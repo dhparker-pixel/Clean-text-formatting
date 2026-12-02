@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ICAT Clean Paste</title>
+<style>
+    * {
+        box-sizing: border-box
+    }
+
+    body {
+        font: 16px/1.6 system-ui, sans-serif;
+        background: #f4f5f7;
+        color: #20252b;
+        margin: 0
+    }
+
+    main {
+        max-width: 1100px;
+        margin: auto;
+        padding: 32px 20px
+    }
+
+    h1 {
+        margin: 0;
+        font-size: 36px;
+        letter-spacing: -1.5px
+    }
+
+    p {
+        margin: 8px 0 20px
+    }
+
+    .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 20px
+    }
+
+    .panel {
+        background: white;
+        border: 1px solid #d7dce2;
+        border-radius: 12px;
+        padding: 20px
+    }
+
+    h2 {
+        font-size: 18px;
+        margin: 0 0 12px
+    }
+
+    .editor,
+    textarea {
+        width: 100%;
+        min-height: 300px;
+        border: 1px solid #a9b1bc;
+        border-radius: 8px;
+        padding: 14px;
+        overflow: auto;
+        overflow-wrap: anywhere;
+        background: white;
+        color: #20252b
+    }
+
+    .editor:empty:before {
+        content: attr(data-placeholder);
+        color: #68717d;
+        pointer-events: none
+    }
+
+    button {
+        font: inherit;
+        font-weight: 600;
+        border: 1px solid #a9b1bc;
+        background: white;
+        color: #20252b;
+        border-radius: 7px;
+        padding: 8px 14px;
+        cursor: pointer
+    }
+
+    button.primary {
+        background: #263d60;
+        color: white;
+        border-color: #263d60
+    }
+
+    button:disabled {
+        opacity: .5;
+        cursor: default
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    .editor:focus-visible,
+    textarea:focus-visible {
+        outline: 3px solid #407ac1;
+        outline-offset: 3px
+    }
+
+    .actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin: 14px 0
+    }
+
+    .opts {
+        display: flex;
+        gap: 20px;
+        flex-wrap: wrap;
+        margin: 20px 0
+    }
+
+    label {
+        cursor: pointer
+    }
+
+    textarea {
+        font: 13px/1.5 monospace;
+        min-height: 180px
+    }
+
+    #status {
+        min-height: 26px;
+        color: #334d68
+    }
+
+    table {
+        border-collapse: collapse
+    }
+
+    td,
+    th {
+        border: 1px solid #ccd1d7;
+        padding: 5px
+    }
+
+    footer {
+        font-size: 13px;
+        color: #56616e;
+        margin-top: 20px
+    }
+
+    @media(max-width:760px) {
+        .grid {
+            grid-template-columns: 1fr
+        }
+
+        .editor {
+            min-height: 190px
+        }
+    }
+</style>
+<main>
+    <h1>ICAT Clean Paste</h1>
+    <p>Removes imported formatting and keeps meaningful content.</p>
+    <div class="opts"><label><input type="checkbox" id="flatten" checked> Flatten spreadsheet
+            tables</label><label><input type="checkbox" id="newtab"> Open external links in new
+            tabs</label><label><input type="checkbox" id="typography" checked> Normalize invisible characters</label>
+    </div>
+    <div class="grid">
+        <section class="panel">
+            <h2 id="inlabel">1. Paste original content</h2>
+            <div id="input" class="editor" contenteditable="true" role="textbox" aria-multiline="true"
+                aria-labelledby="inlabel" data-placeholder="Paste from Google Sheets, Docs, Word or email..."></div>
+            <div class="actions"><button id="example">Try example</button><button id="clear">Clear</button></div>
+        </section>
+        <section class="panel">
+            <h2 id="outlabel">2. Cleaned content</h2>
+            <div id="output" class="editor" contenteditable="true" role="textbox" aria-multiline="true"
+                aria-labelledby="outlabel" data-placeholder="Cleaned content appears automatically."></div>
+            <div class="actions"><button class="primary" id="copy">Copy rich text</button><button id="copyhtml">Copy
+                    HTML</button><button id="view">Show HTML</button></div>
+        </section>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+    <section id="sourcepanel" hidden class="panel">
+        <h2><label for="source">Clean HTML source</label></h2><textarea id="source" readonly></textarea>
+    </section>
+    <footer>Local only. No network requests, accounts, or external libraries. Review content before publishing.</footer>
+</main>
+<script>
+    'use strict';
+    const $ = id => document.getElementById(id);
+    const input = $('input');
+    const output = $('output');
+    const status = $('status');
+    let original = '';
+
+    // Only these elements and attributes are retained in sanitized output.
+    const allowed = new Set(
+        'P BR STRONG EM A UL OL LI H1 H2 H3 H4 H5 H6 BLOCKQUOTE TABLE THEAD TBODY TFOOT TR TD TH DIV HR'.split(' ')
+    );
+    const blocked = new Set(
+        'SCRIPT STYLE IFRAME OBJECT EMBED SVG MATH IMG LINK META TEMPLATE FORM INPUT BUTTON VIDEO AUDIO NOSCRIPT HEAD'.split(' ')
+    );
+
+    // Accept only safe, relative, or explicitly supported link destinations.
+    function safeHref(h) {
+        h = (h || '').trim();
+        return /[\u0000-\u001f\u007f]/.test(h)
+            ? ''
+            : /^(https?:\/\/|mailto:|tel:|#|\/(?![\/\\])|\.\.?\/)/i.test(h)
+                ? h
+                : '';
+    }
+
+    // Parse input into a fresh tree, keeping only allowed markup and formatting.
+    function clean(raw, preview = false) {
+        const doc = new DOMParser().parseFromString(raw, 'text/html');
+        const result = document.createElement('div');
+
+        function walk(n, inherit = { b: false, i: false }, inHeading = false) {
+            const fragment = document.createDocumentFragment();
+
+            if (n.nodeType === 3) {
+                let text = n.nodeValue;
+                if (!preview && $('typography').checked) {
+                    text = text.replace(/[\u200b\ufeff\u00ad]/g, '').replace(/\u00a0/g, ' ');
+                }
+                if (!text) return fragment;
+
+                let node = document.createTextNode(text);
+                if (inherit.i) {
+                    const em = document.createElement('em');
+                    em.append(node);
+                    node = em;
+                }
+                if (inherit.b) {
+                    const strong = document.createElement('strong');
+                    strong.append(node);
+                    node = strong;
+                }
+                return node;
+            }
+
+            if (n.nodeType !== 1 || blocked.has(n.tagName)) return fragment;
+
+            const tag = n.tagName;
+            const style = n.style || {};
+            const weight = style.fontWeight || '';
+            const fontStyle = style.fontStyle || '';
+            let bold = inherit.b;
+            let italic = inherit.i;
+
+            if (tag === 'B' || tag === 'STRONG' || /^(bold|bolder|[6-9]00|1000)$/.test(weight)) {
+                bold = true;
+            }
+            if (/^(normal|[1-5]00)$/.test(weight)) bold = false;
+            if (tag === 'I' || tag === 'EM' || /^(italic|oblique)/.test(fontStyle)) italic = true;
+            if (fontStyle === 'normal') italic = false;
+
+            // Remove all bold formatting inside headings in the cleaned output.
+            const heading = !preview && (inHeading || /^H[1-6]$/.test(tag));
+            if (heading) bold = false;
+
+            let target = tag;
+            if (['B', 'STRONG', 'I', 'EM', 'SPAN', 'FONT'].includes(tag)) target = '';
+            if (
+                !preview &&
+                $('flatten').checked &&
+                ['TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'].includes(tag)
+            ) {
+                target = ['TD', 'TH'].includes(tag) ? 'DIV' : '';
+            }
+
+            let element = allowed.has(target)
+                ? document.createElement(target.toLowerCase())
+                : fragment;
+
+            if (target === 'A') {
+                const href = safeHref(n.getAttribute('href'));
+                if (href) {
+                    element.setAttribute('href', href);
+                    if (!preview && $('newtab').checked && /^https?:/i.test(href)) {
+                        element.setAttribute('target', '_blank');
+                        element.setAttribute('rel', 'noopener noreferrer');
+                    }
+                } else {
+                    element = fragment;
+                }
+            }
+
+            if (['TD', 'TH'].includes(target)) {
+                for (const attribute of ['colspan', 'rowspan']) {
+                    const value = n.getAttribute(attribute);
+                    if (value && /^[1-9]\d{0,2}$/.test(value)) {
+                        element.setAttribute(attribute, value);
+                    }
+                }
+            }
+
+            for (const child of n.childNodes) {
+                element.append(walk(child, { b: bold, i: italic }, heading));
+            }
+            return element;
+        }
+
+        for (const node of doc.body.childNodes) result.append(walk(node));
+
+        // Convert block boundaries and line breaks into non-empty paragraphs.
+        // Preserve heading levels without explicit bold formatting.
+        // Keep semantic lists, blockquotes and unflattened tables intact.
+        if (!preview) normalizeParagraphs(result);
+
+        // Merge adjacent emphasis tags to avoid redundant nested markup.
+        for (const parent of [result, ...result.querySelectorAll('*')]) {
+            let node = parent.firstChild;
+            while (node) {
+                const next = node.nextSibling;
+                if (
+                    next &&
+                    node.nodeType === 1 &&
+                    next.nodeType === 1 &&
+                    ['STRONG', 'EM'].includes(node.tagName) &&
+                    node.tagName === next.tagName
+                ) {
+                    while (next.firstChild) node.append(next.firstChild);
+                    next.remove();
+                } else {
+                    node = next;
+                }
+            }
+        }
+
+        return result.innerHTML;
+    }
+
+    // Normalize each content container without nesting paragraphs inside paragraphs.
+    function normalizeParagraphs(container) {
+        const result = document.createDocumentFragment();
+        const blocks = new Set('P DIV BR'.split(' '));
+        const structures = new Set('UL OL BLOCKQUOTE TABLE HR'.split(' '));
+        let lineTag = 'p';
+        let paragraph = document.createElement(lineTag);
+        let wrappers = [];
+
+        function flush() {
+            // Ignore empty lines, including whitespace and invisible characters.
+            if (paragraph.textContent.replace(/[\s\u200b\ufeff\u00ad]/g, '')) {
+                result.append(paragraph);
+            }
+            paragraph = document.createElement(lineTag);
+            wrappers = [];
+        }
+
+        function appendText(node, ancestors) {
+            // Reopen links and emphasis when a line break splits their content.
+            let common = 0;
+            while (common < wrappers.length && common < ancestors.length &&
+                wrappers[common].source === ancestors[common]) common++;
+            wrappers.length = common;
+            let parent = common ? wrappers[common - 1].element : paragraph;
+            for (const ancestor of ancestors.slice(common)) {
+                const element = ancestor.cloneNode(false);
+                parent.append(element);
+                wrappers.push({ source: ancestor, element });
+                parent = element;
+            }
+            parent.append(node.cloneNode());
+        }
+
+        function walk(node, ancestors = []) {
+            if (node.nodeType === 3) {
+                appendText(node, ancestors);
+                return;
+            }
+            if (node.nodeType !== 1) return;
+
+            const tag = node.tagName;
+            if (blocks.has(tag)) {
+                flush();
+                for (const child of node.childNodes) walk(child, ancestors);
+                flush();
+            } else if (/^H[1-6]$/.test(tag)) {
+                // Preserve the original heading level without adding bold markup.
+                flush();
+                lineTag = tag.toLowerCase();
+                paragraph = document.createElement(lineTag);
+                for (const child of node.childNodes) walk(child, ancestors);
+                flush();
+                lineTag = 'p';
+                paragraph = document.createElement(lineTag);
+            } else if (structures.has(tag)) {
+                flush();
+                const element = node.cloneNode(true);
+                if (tag === 'UL' || tag === 'OL') {
+                    for (const item of element.children) {
+                        if (item.tagName === 'LI') normalizeParagraphs(item);
+                    }
+                } else if (tag === 'TABLE') {
+                    for (const cell of element.querySelectorAll('td, th')) {
+                        if (cell.closest('table') === element) normalizeParagraphs(cell);
+                    }
+                } else if (tag === 'BLOCKQUOTE') {
+                    normalizeParagraphs(element);
+                }
+                result.append(element);
+            } else {
+                for (const child of node.childNodes) walk(child, [...ancestors, node]);
+            }
+        }
+
+        for (const node of container.childNodes) walk(node);
+        flush();
+        container.replaceChildren(result);
+    }
+
+    // Render the sanitized content and keep the source view in sync.
+    function refresh() {
+        output.innerHTML = clean(original);
+        $('source').value = output.innerHTML;
+        status.textContent = 'Content cleaned. Review the result before copying.';
+    }
+
+    // Wrap plain-text lines in paragraphs so pasted text has predictable structure.
+    function plainHTML(text) {
+        const container = document.createElement('div');
+        for (const line of text.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            const paragraph = document.createElement('p');
+            paragraph.textContent = line;
+            container.append(paragraph);
+        }
+        return container.innerHTML;
+    }
+
+    // Sanitize pasted content before displaying or copying it.
+    input.addEventListener('paste', event => {
+        event.preventDefault();
+        original =
+            event.clipboardData.getData('text/html') ||
+            plainHTML(event.clipboardData.getData('text/plain'));
+        input.innerHTML = clean(original, true);
+        refresh();
+    });
+
+    input.addEventListener('input', () => {
+        original = input.innerHTML;
+        refresh();
+    });
+
+    output.addEventListener('paste', event => {
+        event.preventDefault();
+        const text = event.clipboardData.getData('text/plain');
+        document.execCommand('insertText', false, text);
+    });
+
+    output.addEventListener('input', () => {
+        $('source').value = clean(output.innerHTML);
+    });
+
+    // Re-run sanitization when an output option changes.
+    for (const id of ['flatten', 'newtab', 'typography']) {
+        $(id).addEventListener('change', refresh);
+    }
+
+    $('example').onclick = () => {
+        original = '<table><tr><td><span style="font-size:24px;color:red;font-weight:700">Upcoming ICAT events</span><br><span style="font-style:italic;color:green">Everyone is welcome.</span> <a href="https://icat.vt.edu" style="font-family:Georgia">Learn more</a>.</td></tr></table>';
+        input.innerHTML = clean(original, true);
+        refresh();
+    };
+
+    $('clear').onclick = () => {
+        original = '';
+        input.innerHTML = '';
+        output.innerHTML = '';
+        $('source').value = '';
+        status.textContent = 'Cleared.';
+        input.focus();
+    };
+
+    $('view').onclick = () => {
+        const panel = $('sourcepanel');
+        panel.hidden = !panel.hidden;
+        $('view').textContent = panel.hidden ? 'Show HTML' : 'Hide HTML';
+        $('source').value = clean(output.innerHTML);
+    };
+
+    function select(element) {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    }
+
+    $('copy').onclick = async () => {
+        const html = clean(output.innerHTML);
+        if (!html) {
+            status.textContent = 'Nothing to copy.';
+            return;
+        }
+
+        output.innerHTML = html;
+        try {
+            await navigator.clipboard.write([
+                new ClipboardItem({
+                    'text/html': new Blob([html], { type: 'text/html' }),
+                    'text/plain': new Blob([output.innerText], { type: 'text/plain' })
+                })
+            ]);
+            status.textContent = 'Rich text copied. Paste into Ensemble using Command+V.';
+        } catch {
+            select(output);
+            status.textContent = 'Content selected. Press Command+C (or Ctrl+C), then paste into Ensemble.';
+        }
+    };
+
+    $('copyhtml').onclick = async () => {
+        const html = clean(output.innerHTML);
+        $('source').value = html;
+        try {
+            await navigator.clipboard.writeText(html);
+            status.textContent = 'HTML source copied.';
+        } catch {
+            $('sourcepanel').hidden = false;
+            $('source').focus();
+            $('source').select();
+            status.textContent = 'HTML selected. Press Command+C or Ctrl+C.';
+        }
+    };
+</script>
+
+</html>
